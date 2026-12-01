@@ -27,19 +27,14 @@ const EVENT_COLLECTION_SECS: u64 = 5;
 
 /// Collect CDC Insert events until `expected_count` is reached or timeout.
 async fn collect_insert_cells(
-    stream: &mut std::pin::Pin<
-        Box<crate::pg_replicate::postgres_source::CdcStream>,
-    >,
+    stream: &mut std::pin::Pin<Box<crate::pg_replicate::postgres_source::CdcStream>>,
     expected_count: usize,
 ) -> Vec<Vec<Cell>> {
     let mut results = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(EVENT_COLLECTION_SECS);
     while results.len() < expected_count && tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(
-            Duration::from_millis(STREAM_NEXT_TIMEOUT_MS),
-            stream.next(),
-        )
-        .await
+        match tokio::time::timeout(Duration::from_millis(STREAM_NEXT_TIMEOUT_MS), stream.next())
+            .await
         {
             Ok(Some(Ok(CdcEvent::Insert((_, row, _))))) => results.push(row.values),
             Ok(Some(Ok(_))) => {}
@@ -99,7 +94,7 @@ async fn test_ivory_integration_schema_resolution() {
     let _ = create_replication_client_and_slot(slot_name).await;
 
     let schema = fetch_table_schema(publication, table_name).await;
-    let (arrow_schema, _) = postgres_schema_to_moonlink_schema(&schema);
+    let (arrow_schema, _) = postgres_schema_to_moonlink_schema(&schema).unwrap();
 
     // Schema-level source_dialect metadata
     assert_eq!(
@@ -131,7 +126,10 @@ async fn test_ivory_integration_schema_resolution() {
     );
     // TIMESTAMP WITH TIME ZONE → Timestamp(us, UTC)
     assert_eq!(
-        arrow_schema.field_with_name("ora_tstz").unwrap().data_type(),
+        arrow_schema
+            .field_with_name("ora_tstz")
+            .unwrap()
+            .data_type(),
         &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
     );
     // VARCHAR2 → Utf8
@@ -152,12 +150,18 @@ async fn test_ivory_integration_schema_resolution() {
     assert!(num_free.is_nullable());
     // BINARY_FLOAT → Float32
     assert_eq!(
-        arrow_schema.field_with_name("ora_float").unwrap().data_type(),
+        arrow_schema
+            .field_with_name("ora_float")
+            .unwrap()
+            .data_type(),
         &DataType::Float32
     );
     // BINARY_DOUBLE → Float64
     assert_eq!(
-        arrow_schema.field_with_name("ora_double").unwrap().data_type(),
+        arrow_schema
+            .field_with_name("ora_double")
+            .unwrap()
+            .data_type(),
         &DataType::Float64
     );
     // INTERVAL YEAR TO MONTH → Interval(YearMonth)
@@ -257,30 +261,39 @@ async fn test_ivory_integration_cdc_insert() {
     // DATE → Cell::TimeStamp
     assert!(
         matches!(row[1], Cell::TimeStamp(_)),
-        "Oracle DATE must be Cell::TimeStamp, got {:?}", row[1]
+        "Oracle DATE must be Cell::TimeStamp, got {:?}",
+        row[1]
     );
     // TIMESTAMP → Cell::TimeStamp
     assert!(
         matches!(row[2], Cell::TimeStamp(_)),
-        "TIMESTAMP must be Cell::TimeStamp, got {:?}", row[2]
+        "TIMESTAMP must be Cell::TimeStamp, got {:?}",
+        row[2]
     );
     // VARCHAR2 → Cell::String
     assert!(
         matches!(&row[3], Cell::String(s) if s == "hello oracle"),
-        "VARCHAR2 mismatch: {:?}", row[3]
+        "VARCHAR2 mismatch: {:?}",
+        row[3]
     );
     // NUMBER → Cell::Numeric
-    assert!(matches!(row[4], Cell::Numeric(_)), "NUMBER mismatch: {:?}", row[4]);
+    assert!(
+        matches!(row[4], Cell::Numeric(_)),
+        "NUMBER mismatch: {:?}",
+        row[4]
+    );
     // INTERVAL YEAR TO MONTH: 2*12+3 = 27 months
     assert!(
         matches!(row[5], Cell::I32(27)),
-        "INTERVAL YEAR TO MONTH must be 27 months, got {:?}", row[5]
+        "INTERVAL YEAR TO MONTH must be 27 months, got {:?}",
+        row[5]
     );
     // INTERVAL DAY TO SECOND: 5d + 3h + 4m + 5s in µs
     let expected_us: i64 = (5 * 86_400 + 3 * 3_600 + 4 * 60 + 5) * 1_000_000;
     assert!(
         matches!(row[6], Cell::I64(v) if v == expected_us),
-        "INTERVAL DAY TO SECOND expected {expected_us}, got {:?}", row[6]
+        "INTERVAL DAY TO SECOND expected {expected_us}, got {:?}",
+        row[6]
     );
 
     println!("✓ CDC INSERT: all Oracle type Cell values correct");
@@ -333,14 +346,9 @@ async fn test_ivory_integration_copy() {
     let schema = fetch_table_schema(publication, table_name).await;
 
     // Use a non-replication PostgresSource for COPY
-    let mut copy_source = PostgresSource::new(
-        &database_url(),
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let mut copy_source = PostgresSource::new(&database_url(), None, None, false)
+        .await
+        .unwrap();
 
     let (copy_stream, _lsn) = copy_source
         .get_table_copy_stream(&schema.table_name, &schema.column_schemas)
@@ -362,25 +370,33 @@ async fn test_ivory_integration_copy() {
     // DATE → Cell::TimeStamp
     assert!(
         matches!(row[1], Cell::TimeStamp(_)),
-        "Oracle DATE in COPY must be Cell::TimeStamp, got {:?}", row[1]
+        "Oracle DATE in COPY must be Cell::TimeStamp, got {:?}",
+        row[1]
     );
     // VARCHAR2 → Cell::String
     assert!(
         matches!(&row[2], Cell::String(s) if s == "copy test"),
-        "VARCHAR2 mismatch: {:?}", row[2]
+        "VARCHAR2 mismatch: {:?}",
+        row[2]
     );
     // NUMBER(8,3) → Cell::Numeric
-    assert!(matches!(row[3], Cell::Numeric(_)), "NUMBER mismatch: {:?}", row[3]);
+    assert!(
+        matches!(row[3], Cell::Numeric(_)),
+        "NUMBER mismatch: {:?}",
+        row[3]
+    );
     // INTERVAL YEAR TO MONTH: 1*12+6 = 18 months
     assert!(
         matches!(row[4], Cell::I32(18)),
-        "INTERVAL '1-6' must be 18 months, got {:?}", row[4]
+        "INTERVAL '1-6' must be 18 months, got {:?}",
+        row[4]
     );
     // INTERVAL DAY TO SECOND: 2d + 12h in µs
     let expected_us: i64 = (2 * 86_400 + 12 * 3_600) * 1_000_000;
     assert!(
         matches!(row[5], Cell::I64(v) if v == expected_us),
-        "INTERVAL DAY TO SECOND expected {expected_us}, got {:?}", row[5]
+        "INTERVAL DAY TO SECOND expected {expected_us}, got {:?}",
+        row[5]
     );
 
     println!("✓ COPY: all Oracle type Cell values correct");
