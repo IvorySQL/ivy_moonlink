@@ -1,3 +1,4 @@
+use crate::pg_replicate::clients::postgres::ReplicationClientError;
 use crate::pg_replicate::{
     conversions::{numeric::PgNumeric, table_row::TableRow, ArrayCell, Cell},
     ivoryql_types,
@@ -15,10 +16,132 @@ use std::sync::Arc;
 use tokio_postgres::types::{Kind, Type};
 use tracing::warn;
 
+/// Declared (precision, scale) of a numeric typmod, untruncated: postgres allows precision up to
+/// 1000 and scale from -1000 to 1000.
+fn numeric_precision_scale(modifier: i32) -> Option<(i32, i32)> {
+    const VARHDRSZ: i32 = 4;
+    if modifier < VARHDRSZ {
+        return None;
+    }
+    let typmod = modifier - VARHDRSZ;
+    // Derived from: [https://github.com/postgres/postgres/blob/4fbb46f61271f4b7f46ecad3de608fc2f4d7d80f/src/backend/utils/adt/numeric.c#L929v]
+    let precision = (typmod >> 16) & 0xffff;
+    // Derived from: [https://github.com/postgres/postgres/blob/4fbb46f61271f4b7f46ecad3de608fc2f4d7d80f/src/backend/utils/adt/numeric.c#L944]
+    let raw_scale = (typmod & 0x7ff);
+    let scale = (raw_scale ^ 1024) - 1024;
+    Some((precision, scale))
+}
+
+/// The decimal (precision, scale) a numeric column is stored with: its declared ones, or
+/// Decimal128's maximum precision with arrow's default scale for unconstrained `numeric`.
+fn numeric_storage_precision_scale(modifier: i32) -> (i32, i32) {
+    numeric_precision_scale(modifier).unwrap_or((
+        DECIMAL128_MAX_PRECISION as i32,
+        DECIMAL_DEFAULT_SCALE as i32,
+    ))
+}
+
+/// Bring a decoded numeric value to the exact decimal it is stored as, or explain why it cannot be
+/// stored faithfully: more fractional digits than the column scale, more digits than the
+/// precision allows, or NaN / Infinity. Values are never rounded or replaced.
+fn normalize_numeric(value: PgNumeric, modifier: i32) -> Result<PgNumeric, String> {
+    let (precision, scale) = numeric_storage_precision_scale(modifier);
+    let value = match value {
+        PgNumeric::Value(value) => value,
+        PgNumeric::NaN => return Err("NaN cannot be stored in a decimal column".to_string()),
+        PgNumeric::PositiveInf | PgNumeric::NegativeInf => {
+            return Err("Infinity cannot be stored in a decimal column".to_string())
+        }
+    };
+    let rescaled = value.with_scale(scale as i64);
+    if rescaled != value {
+        return Err(format!(
+            "it has more than {scale} fractional digits (stored as decimal({precision}, {scale}))"
+        ));
+    }
+    let (digits, _) = rescaled.as_bigint_and_exponent();
+    let max_precision = precision.clamp(0, DECIMAL128_MAX_PRECISION as i32) as u32;
+    if digits
+        .to_i128()
+        .is_none_or(|d| d.unsigned_abs() >= 10u128.pow(max_precision))
+    {
+        return Err(format!("it does not fit decimal({max_precision}, {scale})"));
+    }
+    Ok(PgNumeric::Value(rescaled))
+}
+
+/// Normalize the numeric values inside a decoded cell of the given column type (see
+/// [`normalize_numeric`]), including array elements and composite fields.
+pub(crate) fn normalize_numeric_cell(
+    typ: &Type,
+    modifier: i32,
+    cell: Cell,
+) -> Result<Cell, String> {
+    // Only these cells can hold numeric values; the rest (most of them) need no type lookup.
+    if !matches!(
+        cell,
+        Cell::Numeric(_)
+            | Cell::Composite(_)
+            | Cell::Array(ArrayCell::Numeric(_) | ArrayCell::Composite(_))
+    ) {
+        return Ok(cell);
+    }
+    // A domain's values are those of its base type.
+    if let Kind::Domain(base) = typ.kind() {
+        return normalize_numeric_cell(base, modifier, cell);
+    }
+    Ok(match cell {
+        Cell::Numeric(value) => Cell::Numeric(normalize_numeric(value, modifier)?),
+        // The list item field is built without the column's typmod (unconstrained), so elements
+        // are scaled to that, not to the declared scale.
+        Cell::Array(ArrayCell::Numeric(values)) => Cell::Array(ArrayCell::Numeric(
+            values
+                .into_iter()
+                .map(|v| v.map(|v| normalize_numeric(v, -1)).transpose())
+                .collect::<Result<_, _>>()?,
+        )),
+        Cell::Composite(values) => Cell::Composite(normalize_composite_fields(typ, values)?),
+        Cell::Array(ArrayCell::Composite(elements)) => {
+            let element_type = match typ.kind() {
+                Kind::Array(inner) => inner,
+                _ => typ,
+            };
+            Cell::Array(ArrayCell::Composite(
+                elements
+                    .into_iter()
+                    .map(|e| {
+                        e.map(|fields| normalize_composite_fields(element_type, fields))
+                            .transpose()
+                    })
+                    .collect::<Result<_, _>>()?,
+            ))
+        }
+        other => other,
+    })
+}
+
+fn normalize_composite_fields(typ: &Type, values: Vec<Cell>) -> Result<Vec<Cell>, String> {
+    let Kind::Composite(fields) = typ.kind() else {
+        return Ok(values);
+    };
+    values
+        .into_iter()
+        .zip(fields)
+        // Composite fields carry no type modifier.
+        .map(|(value, field)| normalize_numeric_cell(field.type_(), -1, value))
+        .collect()
+}
 
 enum ArrowExtensionType {
     Uuid,
     Json,
+}
+
+/// A column whose type mirrors cannot store; `type_name` describes the offending type.
+struct UnsupportedColumn {
+    column: String,
+    oid: u32,
+    type_name: String,
 }
 
 fn postgres_primitive_to_arrow_type(
@@ -27,7 +150,9 @@ fn postgres_primitive_to_arrow_type(
     name: &str,
     mut nullable: bool,
     field_id: &mut i32,
-) -> Field {
+) -> Result<Field, UnsupportedColumn> {
+    let is_ivory = ivoryql_types::is_ivory_type(typ);
+    let is_ivory_number = is_ivory && typ.name() == ivoryql_types::IVORY_NUMBER;
     let (data_type, extension_name) = match *typ {
         Type::BOOL => (DataType::Boolean, None),
         Type::INT2 => (DataType::Int16, None),
@@ -35,13 +160,24 @@ fn postgres_primitive_to_arrow_type(
         Type::INT8 => (DataType::Int64, None),
         Type::FLOAT4 => (DataType::Float32, None),
         Type::FLOAT8 => (DataType::Float64, None),
-        Type::NUMERIC => {
-            // Numeric type can contain invalid values, we will cast them to NULL
-            // so make it nullable.
+        _ if *typ == Type::NUMERIC || is_ivory_number => {
             nullable = true;
-            let (precision, scale) = ivoryql_types::numeric_precision_scale(modifier)
-                .unwrap_or((DECIMAL128_MAX_PRECISION, DECIMAL_DEFAULT_SCALE));
-            (DataType::Decimal128(precision, scale), None)
+            let (precision, scale) = numeric_storage_precision_scale(modifier);
+            // Postgres also accepts numeric(p, s) with s > p or s < 0 (PG15+) and p > 38, which
+            // Decimal128 cannot represent.
+            if precision == 0
+                || precision > DECIMAL128_MAX_PRECISION as i32
+                || scale < 0
+                || scale > precision
+            {
+                return Err(UnsupportedColumn {
+                    column: name.to_string(),
+                    oid: typ.oid(),
+                    type_name: format!("{}({precision},{scale})", typ.name()),
+                });
+            }
+            // Validated above to fit Decimal128.
+            (DataType::Decimal128(precision as u8, scale as i8), None)
         }
         Type::VARCHAR | Type::TEXT | Type::BPCHAR | Type::CHAR | Type::NAME => {
             (DataType::Utf8, None)
@@ -71,32 +207,30 @@ fn postgres_primitive_to_arrow_type(
         Type::BYTEA => (DataType::Binary, None),
         // The type alias for postgres OID is uint32, but iceberg-rust doesn't support unsigned type, so use int64 instead.
         Type::OID => (DataType::Int64, None),
-        _ => {
-            // Handle IvorySQL Oracle-mode types by name (e.g. varchar2, number, date).
-            // These arrive here with Kind::Simple but OIDs unknown to Type::from_oid().
-            if let Some((ivory_data_type, force_nullable)) =
-                ivoryql_types::to_arrow_data_type(typ.name(), modifier)
-            {
-                if force_nullable {
-                    nullable = true;
-                }
-                (ivory_data_type, None)
-            } else {
-                (DataType::Utf8, None) // Default to string for unrecognized types
-            }
+        _ if is_ivory => {
+            let (data_type, force_nullable) =
+                ivoryql_types::to_arrow_data_type(typ.name(), modifier).ok_or_else(|| {
+                    UnsupportedColumn {
+                        column: name.to_string(),
+                        oid: typ.oid(),
+                        type_name: typ.name().to_string(),
+                    }
+                })?;
+            nullable |= force_nullable;
+            (data_type, None)
         }
+        _ => (DataType::Utf8, None), // Default to string for unknown types
     };
 
     let mut field = Field::new(name, data_type, nullable);
     let mut metadata = HashMap::new();
     metadata.insert("PARQUET:field_id".to_string(), field_id.to_string());
-    // For IvorySQL types whose Arrow representation differs semantically (e.g. Oracle DATE
-    // stored as Timestamp), record the original type name so pg_duckdb can restore proper
-    // semantics when reading Iceberg files.
-    if let Some(ivory_type) = ivoryql_types::original_type_metadata(typ.name()) {
+    if let Some(original_type) =
+        ivoryql_types::original_type_metadata(typ.name()).filter(|_| is_ivory)
+    {
         metadata.insert(
             ivoryql_types::FIELD_META_IVORY_ORIGINAL_TYPE.to_string(),
-            ivory_type.to_string(),
+            original_type.to_string(),
         );
     }
     *field_id += 1;
@@ -114,7 +248,7 @@ fn postgres_primitive_to_arrow_type(
         }
     }
 
-    field
+    Ok(field)
 }
 
 fn postgres_type_to_arrow_type(
@@ -123,14 +257,18 @@ fn postgres_type_to_arrow_type(
     name: &str,
     nullable: bool,
     field_id: &mut i32,
-) -> Field {
-    match typ.kind() {
-        Kind::Simple => postgres_primitive_to_arrow_type(typ, modifier, name, nullable, field_id),
+) -> Result<Field, UnsupportedColumn> {
+    // Some Oracle types (such as RAW) are catalog domains with their own mapping.
+    if ivoryql_types::is_ivory_type(typ) {
+        return postgres_primitive_to_arrow_type(typ, modifier, name, nullable, field_id);
+    }
+    Ok(match typ.kind() {
+        Kind::Simple => postgres_primitive_to_arrow_type(typ, modifier, name, nullable, field_id)?,
         Kind::Array(inner) => {
             let item_type = postgres_type_to_arrow_type(
                 inner, /*modifier=*/ -1, /*name=*/ "item", /*nullable=*/ true,
                 field_id,
-            );
+            )?;
             let field = Field::new_list(name, Arc::new(item_type), nullable);
             let mut metadata = HashMap::new();
             metadata.insert("PARQUET:field_id".to_string(), field_id.to_string());
@@ -149,22 +287,36 @@ fn postgres_type_to_arrow_type(
                         field_id,
                     )
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
             let mut field = Field::new_struct(name, fields, nullable);
             let mut metadata = HashMap::new();
             metadata.insert("PARQUET:field_id".to_string(), field_id.to_string());
             *field_id += 1;
             field.with_metadata(metadata)
         }
-        Kind::Enum(_) => Field::new(name, DataType::Utf8, nullable),
-        _ => {
-            todo!("Unsupported type: {:?}", typ);
+        // Stored as its label, like text.
+        Kind::Enum(_) => {
+            postgres_primitive_to_arrow_type(&Type::TEXT, modifier, name, nullable, field_id)?
         }
-    }
+        // Stored as its base type, with the domain's modifier (the column's, see the schema).
+        Kind::Domain(base) => {
+            return postgres_type_to_arrow_type(base, modifier, name, nullable, field_id)
+        }
+        // Rejected when the mirror is created; never panic on one that slips through.
+        _ => {
+            return Err(UnsupportedColumn {
+                column: name.to_string(),
+                oid: typ.oid(),
+                type_name: typ.name().to_string(),
+            })
+        }
+    })
 }
 
 /// Convert a PostgreSQL TableSchema to an Arrow Schema
-pub fn postgres_schema_to_moonlink_schema(table_schema: &TableSchema) -> (Schema, IdentityProp) {
+pub fn postgres_schema_to_moonlink_schema(
+    table_schema: &TableSchema,
+) -> Result<(Schema, IdentityProp), ReplicationClientError> {
     let mut field_id = 0; // Used to indicate different columns, including internal fields within complex type.
     let fields: Vec<Field> = table_schema
         .column_schemas
@@ -178,7 +330,14 @@ pub fn postgres_schema_to_moonlink_schema(table_schema: &TableSchema) -> (Schema
                 &mut field_id,
             )
         })
-        .collect();
+        .collect::<Result<_, _>>()
+        .map_err(|unsupported| {
+            ReplicationClientError::UnsupportedType(
+                format!("{} ({})", unsupported.column, unsupported.type_name),
+                unsupported.oid,
+                table_schema.table_name.to_string(),
+            )
+        })?;
 
     let identity = match &table_schema.lookup_key {
         LookupKey::Key { name: _, columns } => {
@@ -189,32 +348,41 @@ pub fn postgres_schema_to_moonlink_schema(table_schema: &TableSchema) -> (Schema
                         .column_schemas
                         .iter()
                         .position(|cs| cs.name == *c)
-                        .unwrap()
+                        .ok_or_else(|| {
+                            ReplicationClientError::MissingColumn(
+                                c.clone(),
+                                table_schema.table_name.to_string(),
+                            )
+                        })
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
             IdentityProp::new_key(columns, &fields)
         }
         LookupKey::FullRow => IdentityProp::FullRow,
     };
-
-    // If any column is an IvorySQL Oracle-mode type, annotate the schema so that
-    // downstream consumers (e.g. pg_duckdb) can apply correct type semantics.
-    let has_ivory_type = table_schema
+    let mut metadata = HashMap::new();
+    if table_schema
         .column_schemas
         .iter()
-        .any(|col| ivoryql_types::is_ivory_type(&col.typ));
-    let schema = if has_ivory_type {
-        let mut schema_meta = HashMap::new();
-        schema_meta.insert(
+        .any(|col| contains_ivory_type(&col.typ))
+    {
+        metadata.insert(
             ivoryql_types::SCHEMA_META_SOURCE_DIALECT.to_string(),
             ivoryql_types::SOURCE_DIALECT_IVORYQL_ORACLE.to_string(),
         );
-        Schema::new_with_metadata(fields, schema_meta)
-    } else {
-        Schema::new(fields)
-    };
+    }
+    Ok((Schema::new_with_metadata(fields, metadata), identity))
+}
 
-    (schema, identity)
+fn contains_ivory_type(typ: &Type) -> bool {
+    ivoryql_types::is_ivory_type(typ)
+        || match typ.kind() {
+            Kind::Domain(base) | Kind::Array(base) => contains_ivory_type(base),
+            Kind::Composite(fields) => fields
+                .iter()
+                .any(|field| contains_ivory_type(field.type_())),
+            _ => false,
+        }
 }
 
 pub(crate) struct PostgresTableRow(pub TableRow);
@@ -269,9 +437,13 @@ fn convert_array_cell(cell: ArrayCell) -> Vec<RowValue> {
             .into_iter()
             .map(|v| {
                 v.map(|n| match n {
+                    // Normalized when decoded, so the digits fit.
                     PgNumeric::Value(bigdecimal) => {
                         let (int_val, _) = bigdecimal.into_bigint_and_exponent();
-                        RowValue::Decimal(int_val.to_i128().unwrap())
+                        int_val
+                            .to_i128()
+                            .map(RowValue::Decimal)
+                            .unwrap_or(RowValue::Null)
                     }
                     _ => RowValue::Null,
                 })
@@ -321,7 +493,7 @@ fn convert_array_cell(cell: ArrayCell) -> Vec<RowValue> {
         ArrayCell::Json(values) => values
             .into_iter()
             .map(|v| {
-                v.map(|j| RowValue::ByteArray(j.to_string().as_bytes().to_vec()))
+                v.map(|j| RowValue::ByteArray(j.into_bytes()))
                     .unwrap_or(RowValue::Null)
             })
             .collect(),
@@ -368,7 +540,7 @@ impl From<Cell> for RowValue {
             Cell::TimeStamp(value) => RowValue::Int64(value.and_utc().timestamp_micros()),
             Cell::TimeStampTz(value) => RowValue::Int64(value.timestamp_micros()),
             Cell::Uuid(value) => RowValue::FixedLenByteArray(*value.as_bytes()),
-            Cell::Json(value) => RowValue::ByteArray(value.to_string().as_bytes().to_vec()),
+            Cell::Json(value) => RowValue::ByteArray(value.into_bytes()),
             Cell::Bytes(value) => RowValue::ByteArray(value),
             Cell::Array(value) => RowValue::Array(convert_array_cell(value)),
             Cell::Composite(value) => {
@@ -378,9 +550,13 @@ impl From<Cell> for RowValue {
             }
             Cell::Numeric(value) => {
                 match value {
+                    // Normalized when decoded, so the digits fit.
                     PgNumeric::Value(bigdecimal) => {
                         let (int_val, _) = bigdecimal.into_bigint_and_exponent();
-                        RowValue::Decimal(int_val.to_i128().unwrap())
+                        int_val
+                            .to_i128()
+                            .map(RowValue::Decimal)
+                            .unwrap_or(RowValue::Null)
                     }
                     _ => {
                         // DevNote:
@@ -412,6 +588,113 @@ mod tests {
     use moonlink::row::RowValue;
     use std::str::FromStr;
 
+    #[test]
+    fn numeric_values_are_stored_exactly_or_rejected() {
+        let typmod = |precision: i32, scale: i32| ((precision << 16) | scale) + 4;
+        let decimal = |text: &str, modifier: i32| -> Result<i128, String> {
+            let cell = Cell::Numeric(text.parse::<PgNumeric>().unwrap());
+            match normalize_numeric_cell(&Type::NUMERIC, modifier, cell)? {
+                Cell::Numeric(PgNumeric::Value(v)) => {
+                    Ok(v.into_bigint_and_exponent().0.to_i128().unwrap())
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        // Unconstrained numeric is stored as decimal(38, 10).
+        assert_eq!(decimal("1.5", -1), Ok(15_000_000_000));
+        assert_eq!(decimal("-0.0000000001", -1), Ok(-1));
+        assert_eq!(
+            decimal("123456789012345678.5", -1),
+            Ok(1_234_567_890_123_456_785_000_000_000)
+        );
+        assert!(decimal("1.23456789012", -1)
+            .unwrap_err()
+            .contains("fractional digits"));
+        assert!(decimal("1e39", -1).unwrap_err().contains("does not fit"));
+        assert!(decimal("1e28", -1).unwrap_err().contains("does not fit"));
+        assert!(decimal("NaN", -1).unwrap_err().contains("NaN"));
+        assert!(decimal("Infinity", -1).unwrap_err().contains("Infinity"));
+        // Declared precision and scale.
+        assert_eq!(decimal("12.5", typmod(20, 5)), Ok(1_250_000));
+        assert!(decimal("1.000001", typmod(20, 5)).is_err());
+        // Array elements are scaled to the list item field, decimal(38, 10), whatever the
+        // column's typmod.
+        let array = Cell::Array(ArrayCell::Numeric(vec![
+            Some("2.50".parse().unwrap()),
+            None,
+        ]));
+        match normalize_numeric_cell(&Type::NUMERIC_ARRAY, typmod(10, 2), array).unwrap() {
+            Cell::Array(ArrayCell::Numeric(values)) => match &values[..] {
+                [Some(PgNumeric::Value(v)), None] => {
+                    assert_eq!(v.as_bigint_and_exponent(), (25_000_000_000i64.into(), 10))
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+        let item =
+            postgres_type_to_arrow_type(&Type::NUMERIC_ARRAY, typmod(10, 2), "a", true, &mut 0)
+                .ok()
+                .unwrap();
+        match item.data_type() {
+            DataType::List(item) => assert_eq!(item.data_type(), &DataType::Decimal128(38, 10)),
+            other => panic!("unexpected {other:?}"),
+        }
+        let bad = Cell::Array(ArrayCell::Numeric(vec![Some("NaN".parse().unwrap())]));
+        assert!(normalize_numeric_cell(&Type::NUMERIC_ARRAY, -1, bad).is_err());
+    }
+
+    #[test]
+    fn numeric_typmods_decimal128_cannot_store_are_rejected() {
+        let typmod = |precision: i32, scale: i32| ((precision << 16) | (scale & 0x7ff)) + 4;
+        let schema_with = |modifier: i32| TableSchema {
+            table_name: TableName {
+                schema: "public".to_string(),
+                name: "nums".to_string(),
+            },
+            src_table_id: 1,
+            column_schemas: vec![ColumnSchema {
+                name: "v".to_string(),
+                typ: Type::NUMERIC,
+                modifier,
+                nullable: true,
+            }],
+            lookup_key: LookupKey::FullRow,
+        };
+        for (precision, scale) in [(3, 6), (3, -3), (50, 2)] {
+            let err = postgres_schema_to_moonlink_schema(&schema_with(typmod(precision, scale)))
+                .unwrap_err();
+            assert!(
+                format!("{err}").contains(&format!("numeric({precision},{scale})")),
+                "{err}"
+            );
+        }
+        assert!(postgres_schema_to_moonlink_schema(&schema_with(typmod(38, 10))).is_ok());
+        assert!(postgres_schema_to_moonlink_schema(&schema_with(-1)).is_ok());
+    }
+
+    #[test]
+    fn unsupported_column_type_is_an_error_not_a_panic() {
+        let table_schema = TableSchema {
+            table_name: TableName {
+                schema: "public".to_string(),
+                name: "ranges".to_string(),
+            },
+            src_table_id: 1,
+            column_schemas: vec![ColumnSchema {
+                name: "r".to_string(),
+                typ: Type::INT4_RANGE,
+                modifier: -1,
+                nullable: true,
+            }],
+            lookup_key: LookupKey::FullRow,
+        };
+        let err = postgres_schema_to_moonlink_schema(&table_schema).unwrap_err();
+        assert!(
+            matches!(err, crate::pg_replicate::clients::postgres::ReplicationClientError::UnsupportedType(ref column, _, ref relation) if column == "r (int4range)" && relation == "public.ranges"),
+            "{err:?}"
+        );
+    }
     #[test]
     fn test_table_schema_to_arrow_schema() {
         let table_schema = TableSchema {
@@ -635,7 +918,7 @@ mod tests {
             },
         };
 
-        let (arrow_schema, identity) = postgres_schema_to_moonlink_schema(&table_schema);
+        let (arrow_schema, identity) = postgres_schema_to_moonlink_schema(&table_schema).unwrap();
         assert_eq!(arrow_schema.fields().len(), 26);
 
         assert_eq!(arrow_schema.field(0).name(), "bool_field");
@@ -830,7 +1113,7 @@ mod tests {
                         .with_timezone(&Utc),
                 ),
                 Cell::Uuid(uuid::Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()),
-                Cell::Json(serde_json::from_str(r#"{"name":"Alice"}"#).unwrap()),
+                Cell::Json(r#"{"name":"Alice"}"#.to_string()),
                 Cell::Null,
             ],
         });
@@ -1187,7 +1470,7 @@ mod tests {
             pg_col("id", Type::INT4),
             ivory_col("created_at", "oradate"),
         ]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
 
         let field = schema.field_with_name("created_at").unwrap();
         assert_eq!(
@@ -1208,7 +1491,7 @@ mod tests {
     fn test_ivory_timestamp_types() {
         // oratimestamp — no timezone.
         let ts = make_table_schema(vec![ivory_col("ts", "oratimestamp")]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         assert_eq!(
             schema.field_with_name("ts").unwrap().data_type(),
             &DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None)
@@ -1217,13 +1500,10 @@ mod tests {
         // oratimestamptz / oratimestampltz — with timezone.
         for type_name in ["oratimestamptz", "oratimestampltz"] {
             let ts = make_table_schema(vec![ivory_col("ts", type_name)]);
-            let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+            let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
             assert_eq!(
                 schema.field_with_name("ts").unwrap().data_type(),
-                &DataType::Timestamp(
-                    arrow::datatypes::TimeUnit::Microsecond,
-                    Some("UTC".into())
-                ),
+                &DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some("UTC".into())),
                 "Expected Timestamp(us, UTC) for {type_name}"
             );
         }
@@ -1232,14 +1512,14 @@ mod tests {
     #[test]
     fn test_ivory_interval_types() {
         let ts = make_table_schema(vec![ivory_col("ym", "yminterval")]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         assert_eq!(
             schema.field_with_name("ym").unwrap().data_type(),
             &DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth)
         );
 
         let ts = make_table_schema(vec![ivory_col("ds", "dsinterval")]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         assert_eq!(
             schema.field_with_name("ds").unwrap().data_type(),
             &DataType::Duration(arrow::datatypes::TimeUnit::Microsecond)
@@ -1256,9 +1536,13 @@ mod tests {
             "xmltype",
         ] {
             let ts = make_table_schema(vec![ivory_col("col", type_name)]);
-            let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+            let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
             let field = schema.field_with_name("col").unwrap();
-            assert_eq!(field.data_type(), &DataType::Utf8, "{type_name} should map to Utf8");
+            assert_eq!(
+                field.data_type(),
+                &DataType::Utf8,
+                "{type_name} should map to Utf8"
+            );
             assert!(
                 field
                     .metadata()
@@ -1272,14 +1556,17 @@ mod tests {
     #[test]
     fn test_ivory_number_no_modifier_maps_to_decimal128() {
         let ts = make_table_schema(vec![ivory_col("amount", "number")]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         let field = schema.field_with_name("amount").unwrap();
         assert_eq!(
             field.data_type(),
             &DataType::Decimal128(DECIMAL128_MAX_PRECISION, DECIMAL_DEFAULT_SCALE),
             "NUMBER without precision must map to Decimal128(38,10), same as PG NUMERIC"
         );
-        assert!(field.is_nullable(), "NUMBER is always nullable (NaN/Inf → NULL)");
+        assert!(
+            field.is_nullable(),
+            "NUMBER preserves the nullable Decimal128 mapping"
+        );
     }
 
     #[test]
@@ -1293,7 +1580,7 @@ mod tests {
             modifier,
             nullable: false,
         }]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         let field = schema.field_with_name("price").unwrap();
         assert_eq!(field.data_type(), &DataType::Decimal128(10, 2));
         assert!(field.is_nullable(), "Decimal128 NUMBER must be nullable");
@@ -1302,8 +1589,15 @@ mod tests {
     #[test]
     fn test_ivory_raw_maps_to_binary() {
         for type_name in ["raw", "long_raw"] {
-            let ts = make_table_schema(vec![ivory_col("data", type_name)]);
-            let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+            let mut column = ivory_col("data", type_name);
+            column.typ = Type::new(
+                type_name.to_string(),
+                column.typ.oid(),
+                Kind::Domain(Type::BYTEA),
+                ivoryql_types::IVORY_SCHEMA.to_string(),
+            );
+            let ts = make_table_schema(vec![column]);
+            let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
             assert_eq!(
                 schema.field_with_name("data").unwrap().data_type(),
                 &DataType::Binary,
@@ -1318,7 +1612,7 @@ mod tests {
             ivory_col("f32", "binary_float"),
             ivory_col("f64", "binary_double"),
         ]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         assert_eq!(
             schema.field_with_name("f32").unwrap().data_type(),
             &DataType::Float32
@@ -1335,7 +1629,7 @@ mod tests {
             pg_col("id", Type::INT4),
             ivory_col("name", "oravarcharchar"),
         ]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         assert_eq!(
             schema
                 .metadata()
@@ -1352,7 +1646,7 @@ mod tests {
             pg_col("name", Type::TEXT),
             pg_col("ts", Type::TIMESTAMP),
         ]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         assert!(
             schema
                 .metadata()
@@ -1366,7 +1660,7 @@ mod tests {
     fn test_standard_pg_date_still_maps_to_date32() {
         // Regression: standard PG DATE must not be affected by the IvorySQL date override.
         let ts = make_table_schema(vec![pg_col("d", Type::DATE)]);
-        let (schema, _) = postgres_schema_to_moonlink_schema(&ts);
+        let (schema, _) = postgres_schema_to_moonlink_schema(&ts).unwrap();
         assert_eq!(
             schema.field_with_name("d").unwrap().data_type(),
             &DataType::Date32,

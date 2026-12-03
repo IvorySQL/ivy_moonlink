@@ -3,7 +3,6 @@ members = [
     "src/moonlink",
     "src/moonlink_backend",
     "src/moonlink_connectors",
-    "src/moonlink_datafusion",
     "src/moonlink_error",
     "src/moonlink_metadata_store",
     "src/moonlink_proto",
@@ -14,13 +13,12 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.0.1"
+version = "0.3.0"
 edition = "2021"
 license = "LicenseRef-BSL-1.1"
 
 [workspace.dependencies]
 anyhow = "1.0"
-apache-avro = "0.20"
 arrow = { version = "56", default-features = false, features = [
   "canonical_extension_types",
 ] }
@@ -35,27 +33,20 @@ bincode = { version = "2", features = ["serde"] }
 bitstream-io = "4.9"
 bytes = "1.0"
 chrono = { version = "0.4", default-features = false }
-clap = { version = "4", features = ["derive"] }
 const_format = "0.2"
 crc32fast = "1"
-datafusion = "50"
-datafusion-cli = "50"
-deltalake = { version = "0.29", features = ["deltalake-aws", "deltalake-gcp"] }
 fastbloom = "0.14"
 futures = { version = "0.3", default-features = false }
 hashbrown = "0.16"
 iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "4a6ea15a7dd73e7c68b0a24441820b13bdd22a92", default-features = false, features = [
   "storage-fs",
 ] }
-iceberg-catalog-glue = { git = "https://github.com/apache/iceberg-rust", rev = "4a6ea15a7dd73e7c68b0a24441820b13bdd22a92" }
-iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "4a6ea15a7dd73e7c68b0a24441820b13bdd22a92" }
 itertools = "0.14"
-lru = "0.16"
+lru = "0.18.2"
 moka = { version = "0.12", features = ["future"] }
 moonlink = { path = "src/moonlink" }
 moonlink_backend = { path = "src/moonlink_backend" }
 moonlink_connectors = { path = "src/moonlink_connectors" }
-moonlink_datafusion = { path = "src/moonlink_datafusion" }
 moonlink_error = { path = "src/moonlink_error" }
 moonlink_metadata_store = { path = "src/moonlink_metadata_store" }
 moonlink_proto = { path = "src/moonlink_proto" }
@@ -68,26 +59,7 @@ native-tls = "0.2.14"
 nix = { version = "0.30", default-features = false, features = ["fs"] }
 num-bigint = "0.4"
 num-traits = "0.2"
-object_store = "0.12"
 opendal = { version = "0.54", default-features = false, features = ["layers-throttle"] }
-opentelemetry = { version = "0.31", default-features = false, features = [
-  "trace",
-  "metrics",
-] }
-opentelemetry-otlp = { version = "0.31", default-features = false, features = [
-  "reqwest-blocking-client",
-  "http-proto",
-  "trace",
-  "metrics",
-] }
-opentelemetry-stdout = { version = "0.31", default-features = false, features = [
-    "trace",
-    "metrics",
-] }
-opentelemetry_sdk = { version = "0.31", default-features = false, features = [
-  "trace",
-  "metrics",
-] }
 parquet = { version = "56", default-features = false, features = [
   "arrow",
   "async",
@@ -96,9 +68,6 @@ parquet = { version = "56", default-features = false, features = [
 paste = "1"
 postgres-native-tls = { git = "https://github.com/Mooncake-labs/rust-postgres.git", rev = "14c8e599f5551a8caa96ff5023685a6f537a1455" }
 postgres-replication = { git = "https://github.com/Mooncake-labs/rust-postgres.git", rev = "14c8e599f5551a8caa96ff5023685a6f537a1455" }
-postgres-types = { git = "https://github.com/Mooncake-Labs/rust-postgres.git", rev = "14c8e599f5551a8caa96ff5023685a6f537a1455", features = [
-  "with-serde_json-1",
-] }
 prost = "0.14"
 prost-types = "0.14"
 rand = "0.9"
